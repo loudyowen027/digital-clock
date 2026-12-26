@@ -551,7 +551,7 @@ static DWORD WINAPI worker(void*) {
     g_dir = wstr(buf) + L"\\Microsoft\\Windows\\Notifications";
     g_db = g_dir + L"\\wpndatabase.db";
     GetTempPathW(MAX_PATH, buf);
-    g_snap = wstr(buf) + L"DigitalClock-wpn.db";
+    g_snap = wstr(buf) + L"PortableDesktop-wpn.db";
     g_primed = false; g_newest = 0; g_useSnapshot = false; g_seen.clear();
 
     ULONGLONG lastStamp = 0, lastHookCheck = GetTickCount64(), retryAt = 0;

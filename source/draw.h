@@ -27,7 +27,10 @@ void roundRect(Surf&, float x, float y, float w, float h, float r, Col fill, Col
 void softShadow(Surf&, float x, float y, float w, float h, float r, float spread, float alpha);
 void line(Surf&, const float* pts, int n, bool closed, float width, Col);  // n points, round joins
 void circle(Surf&, float cx, float cy, float r, float width, Col);          // width 0 = filled
-void blit(Surf& dst, const Surf& src, int atX, int atY, float alpha);
+void triangle(Surf&, const float* pts, Col);                                 // 3 points, clockwise
+void roundCorners(Surf&, float r);                                          // cuts the corners off a picture
+void columns(Surf&, const float* tall, const float* opacity, int bottom, float full, Col, float edge);  // one height and opacity per device pixel column, for the visualizer
+void blit(Surf& dst, const Surf& src, int atX, int atY, float alpha, bool opaque = false);  // opaque = src has no see-through pixels
 SIZE textSize(const wstr&, float maxW, const TextOpt&);                     // device pixels
 void text(Surf&, const wstr&, float x, float y, float w, Col, const TextOpt&);
 
@@ -39,3 +42,4 @@ void bigText(Surf&, const wstr& s, const wchar_t* family, float size, float devX
 void blurMask(uint8_t* m, int w, int h, int radius);
 void blurColor(Surf&, int radius);
 bool loadImage(const wstr& path, int w, int h, bool contain, Surf& out);    // scaled to w x h device pixels
+bool loadImage(const std::vector<uint8_t>& file, int w, int h, Surf& out);  // same, from an image file held in memory

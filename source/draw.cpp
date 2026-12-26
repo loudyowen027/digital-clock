@@ -2,6 +2,7 @@
 #include <d2d1.h>
 #include <wincodec.h>
 #include <math.h>
+#include <emmintrin.h>
 #include <algorithm>
 using std::min; using std::max;
 
@@ -33,6 +34,23 @@ static inline void put(uint32_t& d, uint32_t rgb, uint32_t a) {
     d = (A << 24) | (r << 16) | (g << 8) | b;
 }
 
+// One colour at one opacity over a row, four pixels at a time. Rounds like put().
+static void putRow(uint32_t* d, int n, uint32_t rgb, uint32_t a) {
+    if (!a) return;
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi16(128), inv = _mm_set1_epi16((short)(255 - min(a, 255u)));
+    const __m128i src = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_set1_epi32((int)(0xFF000000 | rgb)), zero), _mm_set1_epi16((short)min(a, 255u)));
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m128i v = _mm_loadu_si128((__m128i*)(d + i));
+        __m128i lo = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(v, zero), inv), src), half);
+        __m128i hi = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(v, zero), inv), src), half);
+        lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+        hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+        _mm_storeu_si128((__m128i*)(d + i), _mm_packus_epi16(lo, hi));
+    }
+    for (; i < n; i++) put(d[i], rgb, a);
+}
+
 // Runs fn(px, py) -> coverage 0..1 over the clipped device box.
 template <class F> static void shade(Surf& s, float x0, float y0, float x1, float y1, Col c, F fn) {
     int ax = max(s.cx0, (int)floorf(x0)), ay = max(s.cy0, (int)floorf(y0));
@@ -53,7 +71,7 @@ void fillRect(Surf& s, float x, float y, float w, float h, Col c) {
     uint32_t a = (uint32_t)(c.a * 255 + .5f);
     for (int yy = ay; yy < by; yy++) {
         uint32_t* row = s.p + (size_t)(yy - s.y) * s.w - s.x;
-        for (int xx = ax; xx < bx; xx++) put(row[xx], c.rgb, a);
+        if (bx > ax) putRow(row + ax, bx - ax, c.rgb, a);
     }
 }
 
@@ -117,13 +135,66 @@ void circle(Surf& s, float cx, float cy, float r, float width, Col c) {
     });
 }
 
-void blit(Surf& d, const Surf& s, int X, int Y, float alpha) {
+void triangle(Surf& s, const float* t, Col c) {  // filled, corners given clockwise
+    float p[6], x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < 6; i++) p[i] = t[i] * S;
+    for (int i = 0; i < 6; i += 2) { x0 = min(x0, p[i]); x1 = max(x1, p[i]); y0 = min(y0, p[i + 1]); y1 = max(y1, p[i + 1]); }
+    shade(s, x0 - 1, y0 - 1, x1 + 1, y1 + 1, c, [&](float px, float py) {
+        float d = 1e9f;
+        for (int i = 0; i < 3; i++) {
+            const float *a = p + i * 2, *b = p + (i + 1) % 3 * 2;
+            float ex = b[0] - a[0], ey = b[1] - a[1];
+            d = min(d, (ex * (py - a[1]) - ey * (px - a[0])) / sqrtf(ex * ex + ey * ey));
+        }
+        return d + .5f;
+    });
+}
+
+void roundCorners(Surf& im, float r) {
+    Surf mk;
+    mk.alloc(0, 0, im.w, im.h);
+    roundRect(mk, 0, 0, im.w / S, im.h / S, r, { 0xFFFFFF, 1 });
+    if (mk.p) for (size_t i = 0, n = (size_t)im.w * im.h; i < n; i++) {
+        uint32_t a = mk.p[i] >> 24, v = im.p[i], o = 0;
+        for (int k = 0; k < 32; k += 8) o |= (((v >> k) & 255) * a / 255) << k;
+        im.p[i] = o;
+    }
+    mk.release();
+}
+
+// Columns rising from the bottom, fading in towards their full height; edge = extra opacity along the top.
+void columns(Surf& s, const float* tall, const float* opacity, int bottom, float full, Col c, float edge) {
+    const float e = max(1.f, 2 * S);
+    static std::vector<float> thick;  // the line along the top is measured straight down, so slopes need more of it
+    if (edge > 0) {
+        thick.assign(s.cx1, 1);
+        for (int x = max(1, s.cx0); x + 1 < s.cx1; x++) { float d = (tall[x + 1] - tall[x - 1]) / 2; thick[x] = sqrtf(1 + d * d); }
+    }
+    for (int y = max(s.cy0, bottom - (int)ceilf(full)); y < min(s.cy1, bottom); y++) {
+        uint32_t* row = s.p + (size_t)(y - s.y) * s.w - s.x;
+        const float up = (float)(bottom - 1 - y), a = c.a * (.35f + .65f * up / full) * 255;
+        for (int x = s.cx0; x < s.cx1;) {
+            float v = tall[x] - up;
+            if (v <= 0) { x++; continue; }
+            float rim = edge > 0 ? e * thick[x] : 1;
+            if (v >= rim) {  // inside: runs of equal opacity go fast
+                int n = x + 1;
+                while (n < s.cx1 && opacity[n] == opacity[x] && tall[n] - up >= (edge > 0 ? e * thick[n] : 1)) n++;
+                putRow(row + x, n - x, c.rgb, (uint32_t)(a * opacity[x] + .5f));
+                x = n;
+            } else { put(row[x], c.rgb, (uint32_t)min(255.f, (a + edge * 255) * opacity[x] * min(v, 1.f))); x++; }
+        }
+    }
+}
+
+void blit(Surf& d, const Surf& s, int X, int Y, float alpha, bool opaque) {
     int ax = max(d.cx0, X), ay = max(d.cy0, Y), bx = min(d.cx1, X + s.w), by = min(d.cy1, Y + s.h);
     uint32_t k = (uint32_t)(max(0.f, min(1.f, alpha)) * 255 + .5f);
     if (!k || !s.p) return;
     for (int y = ay; y < by; y++) {
         uint32_t* dr = d.p + (size_t)(y - d.y) * d.w - d.x;
         const uint32_t* sr = s.p + (size_t)(y - Y) * s.w - X;
+        if (opaque && bx > ax) { memcpy(dr + ax, sr + ax, (size_t)(bx - ax) * 4); continue; }
         for (int x = ax; x < bx; x++) {
             uint32_t c = sr[x];
             if (!(c >> 24)) continue;
@@ -439,7 +510,7 @@ void blurMask(uint8_t* m, int w, int h, int r) { if (r > 0) blurN<1>(m, w, h, r)
 void blurColor(Surf& s, int r) { if (r > 0 && s.p) blurN<4>((uint8_t*)s.p, s.w, s.h, r); }
 
 // ---------------------------------------------------------------- images
-bool loadImage(const wstr& path, int w, int h, bool contain, Surf& out) {
+static bool loadFrom(const wstr* path, const std::vector<uint8_t>* mem, int w, int h, bool contain, Surf& out) {
     static IWICImagingFactory* wic;
     if (!wic) {
         SYS("ole32.dll", CoInitializeEx)(0, COINIT_APARTMENTTHREADED);
@@ -447,9 +518,14 @@ bool loadImage(const wstr& path, int w, int h, bool contain, Surf& out) {
     }
     if (!wic || w <= 0 || h <= 0) return false;
     bool ok = false;
+    IWICStream* st = 0;
     IWICBitmapDecoder* dec = 0; IWICBitmapFrameDecode* fr = 0; IWICBitmapScaler* sc = 0; IWICFormatConverter* cv = 0;
     UINT iw = 0, ih = 0;
-    if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), 0, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+    HRESULT hr;
+    if (path) hr = wic->CreateDecoderFromFilename(path->c_str(), 0, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    else if (SUCCEEDED(hr = wic->CreateStream(&st)) && SUCCEEDED(hr = st->InitializeFromMemory((BYTE*)mem->data(), (DWORD)mem->size())))
+        hr = wic->CreateDecoderFromStream(st, 0, WICDecodeMetadataCacheOnDemand, &dec);
+    if (SUCCEEDED(hr) && dec &&
         SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fr->GetSize(&iw, &ih)) && iw && ih) {
         double k = contain ? min((double)w / iw, (double)h / ih) : max((double)w / iw, (double)h / ih);
         int sw = max(contain ? 1 : w, (int)(iw * k + .5)), sh = max(contain ? 1 : h, (int)(ih * k + .5));
@@ -467,5 +543,8 @@ bool loadImage(const wstr& path, int w, int h, bool contain, Surf& out) {
     if (sc) sc->Release();
     if (fr) fr->Release();
     if (dec) dec->Release();
+    if (st) st->Release();
     return ok;
 }
+bool loadImage(const wstr& path, int w, int h, bool contain, Surf& out) { return loadFrom(&path, 0, w, h, contain, out); }
+bool loadImage(const std::vector<uint8_t>& file, int w, int h, Surf& out) { return !file.empty() && loadFrom(0, &file, w, h, false, out); }
